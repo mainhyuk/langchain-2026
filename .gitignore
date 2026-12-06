@@ -1,0 +1,13 @@
+# 비밀
+.env
+# RAG 자료 · 인덱스 (README · CONTEXT 에 출처만 적는다)
+my_data/
+index_my/
+index_*/
+# 실행 중 생기는 것
+notes.json
+venv/
+.venv/
+__pycache__/
+*.pyc
+.langgraph_api/
