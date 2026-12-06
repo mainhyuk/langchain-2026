@@ -6,61 +6,54 @@ bot_graph.py 가 이 파일을 하위 프로세스로 실행해 도구를 불러
   ① ROUTES["도구"] 설명  ② TOOL_SYSTEM  ③ DANGEROUS(쓰기 · 삭제 도구라면)
 세 곳을 맞춥니다.
 
-혼자 확인: python mcp_server.py --test
+혼자 확인: python mcp_server.py --test 리신
 """
-import ast
 import json
-import operator
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-NOTES = Path(__file__).resolve().parent / "notes.json"
+import bot_config as C
+from build_my_index import lookup
+
+STORIES = C.HERE / C.INDEX / "stories.json"
+NOTES = C.HERE / "notes.json"
 KST = timezone(timedelta(hours=9))
 
-mcp = FastMCP("my_tools", log_level="WARNING")   # 터미널에 요청 로그가 쏟아지지 않게
+mcp = FastMCP("lol_story_tools", log_level="WARNING")   # 터미널에 요청 로그가 쏟아지지 않게
 
 
-# ── 1. 현재 날짜 · 시간 ──────────────────────
+def _stories() -> dict:
+    if not STORIES.exists():
+        return {}
+    return json.loads(STORIES.read_text(encoding="utf-8"))
+
+
+# ── 1. 챔피언 스토리 전체 (원문 그대로) ──────────
 @mcp.tool()
-def now() -> str:
-    """지금 날짜, 요일, 시각(한국 시간)을 알려 준다. '오늘 며칠이야', '지금 몇 시야' 같은 질문에 쓴다."""
-    t = datetime.now(KST)
-    days = "월화수목금토일"
-    return t.strftime(f"%Y년 %m월 %d일 ({days[t.weekday()]}) %H시 %M분")
+def get_full_story(champion: str) -> str:
+    """챔피언 스토리 전체(원문)를 그대로 보여 준다. '야스오 스토리 전체 보여 줘', '리 신 풀버전' 같은 요청에 쓴다.
+    champion 에 챔피언 이름만 넣는다 (예: '야스오', '리 신')."""
+    stories = _stories()
+    if not stories:
+        return "stories.json 이 없습니다. 먼저 python build_my_index.py 를 실행하세요."
+    name = lookup(champion, stories)
+    if not name:
+        return f"'{champion}' 챔피언을 자료에서 찾지 못했습니다."
+    s = stories[name]
+    return f"📖 {name} 스토리 전체 ({len(s['text']):,}자)\n\n{s['text']}"
 
 
-# ── 2. 계산기 ─────────────────────────────────
-_OPS = {
-    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
-    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
-    ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos,
-}
-
-
-def _eval(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return node.value
-    if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.left), _eval(node.right))
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.operand))
-    raise ValueError("숫자와 + - * / // % ** 괄호만 쓸 수 있습니다")
-
-
+# ── 2. 챔피언 목록 ─────────────────────────────
 @mcp.tool()
-def calculate(expression: str) -> str:
-    """사칙연산 계산기. expression 에 '20000*2+5000' 처럼 숫자와 + - * / ( ) 만 넣는다."""
-    try:
-        expr = expression.replace("×", "*").replace("÷", "/").replace(",", "")
-        result = _eval(ast.parse(expr, mode="eval").body)
-        if isinstance(result, float) and result.is_integer():
-            result = int(result)
-        return f"{expression} = {result}"
-    except Exception as e:  # noqa: BLE001
-        return f"계산할 수 없습니다: {e}"
+def list_champions() -> str:
+    """자료에 있는 챔피언 이름 목록과 수를 보여 준다. '어떤 챔피언 있어?', '챔피언 목록' 같은 질문에 쓴다."""
+    names = sorted(_stories())
+    if not names:
+        return "stories.json 이 없습니다. 먼저 python build_my_index.py 를 실행하세요."
+    return f"챔피언 {len(names)}명: " + ", ".join(names)
 
 
 # ── 3. 메모 (쓰기 도구 → DANGEROUS 에 넣어 승인을 받는다) ──
@@ -107,9 +100,12 @@ def delete_note(number: int) -> str:
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     if "--test" in sys.argv:
-        print("now        →", now())
-        print("calculate  →", calculate("20000*2+5000"))
-        print("list_notes →", list_notes())
+        who = sys.argv[sys.argv.index("--test") + 1] if len(sys.argv) > sys.argv.index("--test") + 1 else "리 신"
+        print("list_champions →", list_champions()[:200])
+        print("get_full_story →", get_full_story(who)[:300])
+        print("list_notes     →", list_notes())
     else:
         mcp.run(transport="stdio")

@@ -8,11 +8,12 @@ bot_graph.py — 봇의 두뇌 (LangGraph 분기 그래프 + RAG + MCP 도구 + 
 특수 질문 : "검색 질문" = 답 없이 검색된 근거만 보기 (검색 문제 · 생성 문제 구분용)
 
 그래프:
-  START → prepare(이어 묻기면 질문 다시 쓰기) → classify ─┬─ 주제   → retrieve → generate → END
-                                                        ├─ 도구   → pick_tool ─┬─ (위험 도구) → approve ─(승인)→ run_tools → END
-                                                        │                      └─ (안전 도구) → run_tools → END
-                                                        ├─ 도움말 → help → END
-                                                        └─ 일반   → general → END
+  START → prepare ──→ classify ─┬─ 주제   → retrieve(그 챔피언 청크만) → generate → END
+   (이어 묻기 풀어 쓰기 ·        ├─ 요약   → summarize(스토리 전체 → 요약) → END
+    챔피언 이름 찾기)            ├─ 도구   → pick_tool ─┬─ 위험 도구 → approve ⏸ ─(승인)→ run_tools → END
+                                │                      └─ 안전 도구 ───────────────→ run_tools → END
+                                ├─ 도움말 → help → END
+                                └─ 일반   → general → END
 """
 import argparse
 import asyncio
@@ -20,7 +21,6 @@ import json
 import sys
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -31,6 +31,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
 import bot_config as C
+from build_my_index import find_in_text, norm
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -40,27 +41,35 @@ if hasattr(sys.stdout, "reconfigure"):
 # ─────────────────────────────────────────────
 ROUTES = {
     # 분류 이름: (갈 노드, 분류기에게 주는 설명)
-    "주제": ("retrieve", f"{C.TOPIC} 에 대한 질문"),
-    "도구": ("pick_tool", "지금 날짜 · 시간 묻기, 숫자 계산, 메모 저장 · 메모 보기 · 메모 삭제 요청"),   # ①
+    "주제": ("retrieve", "챔피언 스토리에 대한 구체적인 질문 (왜 · 누가 · 어디서 · 어떻게 · 무엇을)"),
+    "요약": ("summarize", "어떤 챔피언의 스토리를 요약 · 줄거리로 짧게 알려 달라는 요청"),
+    "도구": ("pick_tool", "챔피언 스토리 전체(원문 · 풀버전) 보기, 챔피언 목록 보기, 메모 저장 · 보기 · 삭제"),  # ①
     "도움말": ("help", "이 봇의 사용법이나 할 수 있는 일을 묻는 질문"),
     "일반": ("general", "인사, 잡담, 감사 인사처럼 자료나 도구가 필요 없는 말"),
 }
 
 TOOL_SYSTEM = """너는 도구를 골라 부르는 도우미다. 사용자 요청에 맞는 도구를 정확히 하나 골라 호출한다.
-- now: 오늘 날짜 · 요일 · 지금 시각
-- calculate: 계산식 (expression 에 숫자와 + - * / 만, 예: "20000*2+5000")
+- get_full_story: 챔피언 스토리 전체 원문 (champion 에 챔피언 이름만, 예: "야스오")
+- list_champions: 자료에 있는 챔피언 목록
 - save_note: 메모 저장 (text 에 저장할 내용만)
 - list_notes: 저장된 메모 보기
 - delete_note: 메모 삭제 (number 에 메모 번호)"""                                                # ②
 
 DANGEROUS = {"save_note", "delete_note"}   # ③ 실행 전에 슬랙에서 '@봇 승인' 을 받아야 하는 도구
 
+# 작은 모델이 헷갈리기 쉬운 요청은 낱말로 먼저 나눈다 (챔피언 이름이 있을 때만)
+FULL_WORDS = ["전체", "풀버전", "풀 버전", "풀로", "원문", "전문", "다 보여", "전부 보여", "통째로"]
+SUMMARY_WORDS = ["요약", "줄거리", "간단히", "짧게", "한줄", "한 줄", "세줄", "세 줄"]
+LIST_WORDS = ["챔피언 목록", "챔피언 리스트", "어떤 챔피언", "챔피언 뭐 있", "챔피언 몇 명"]
+
 CLASSIFY_EXAMPLES = [
-    *[(q, "주제") for q in C.TOPIC_EXAMPLES[:2]],
-    ("오늘 며칠이야?", "도구"),
-    ("15000 곱하기 3 계산해 줘", "도구"),
-    ("내일 3시 회의라고 메모해 줘", "도구"),
-    ("내 메모 보여 줘", "도구"),
+    ("리 신이 눈이 먼 이유가 뭐야?", "주제"),
+    ("야스오 형 이름이 뭐야?", "주제"),
+    ("아리 스토리 요약해 줘", "요약"),
+    ("징크스 줄거리 간단히", "요약"),
+    ("야스오 스토리 전체 보여 줘", "도구"),
+    ("어떤 챔피언 있어?", "도구"),
+    ("다음에 볼 챔피언 메모해 줘: 케인", "도구"),
     ("너 뭐 할 수 있어?", "도움말"),
     ("안녕!", "일반"),
     ("고마워", "일반"),
@@ -74,6 +83,8 @@ class BotState(TypedDict, total=False):
     messages: Annotated[list, add_messages]   # 스레드별 대화 기억 (thread_id = 슬랙 스레드)
     question: str                             # 이번에 받은 원래 질문
     query: str                                # 이어 묻기를 풀어 쓴 질문 (검색 · 분류에 씀)
+    champion: str                             # 이번 질문의 챔피언 ("" = 없음)
+    last_champion: str                        # 이 스레드에서 마지막으로 나온 챔피언 ("그럼 걔는…" 용)
     route: str
     docs: list                                # [{"content":…, "metadata":…}]
     sources: list                             # 📚 근거 줄
@@ -91,23 +102,32 @@ def _history(state: BotState, n: int = 6) -> str:
 
 
 def _source_line(meta: dict) -> str:
-    s = meta.get("source", "?")
+    src = meta.get("source", "?")
+    s = src
+    champ = meta.get("champion", "")
+    if champ and norm(champ) not in norm(src):
+        s += f" · {champ}"
     if "page" in meta:
         s += f" p.{meta['page']}"
     if "row" in meta:
         s += f" {meta['row']}행"
-    if meta.get("title") and meta.get("title") != Path(meta.get("source", "")).stem:
+    if meta.get("title") and norm(meta["title"]) != norm(champ):
         s += f" · {meta['title']}"
     return s
+
+
+def _has(text: str, words) -> bool:
+    t = text.replace(" ", "")
+    return any(w.replace(" ", "") in t for w in words)
 
 
 # ─────────────────────────────────────────────
 # 그래프 만들기
 # ─────────────────────────────────────────────
 async def build_graph(use_mcp: bool = True):
-    gen = ChatOllama(model=C.GEN_MODEL, base_url=C.OLLAMA_URL, temperature=0)
+    gen = ChatOllama(model=C.GEN_MODEL, base_url=C.OLLAMA_URL, temperature=0, num_ctx=C.NUM_CTX)
 
-    # ── 인덱스 ──
+    # ── 인덱스 · 스토리 ──
     from langchain_community.vectorstores import FAISS
     from langchain_ollama import OllamaEmbeddings
 
@@ -121,6 +141,10 @@ async def build_graph(use_mcp: bool = True):
             print(f"⚠️ 인덱스는 {built_with} 로 만들었는데 지금 임베딩은 {C.EMBED_MODEL} 입니다 → 검색이 깨집니다.")
     vs = FAISS.load_local(str(idx), OllamaEmbeddings(model=C.EMBED_MODEL, base_url=C.OLLAMA_URL),
                           allow_dangerous_deserialization=True)
+    stories_path = idx / "stories.json"
+    stories = json.loads(stories_path.read_text(encoding="utf-8")) if stories_path.exists() else {}
+    names = list(stories)
+    total = vs.index.ntotal
 
     # ── MCP 도구 ──
     tools = []
@@ -128,7 +152,7 @@ async def build_graph(use_mcp: bool = True):
         from langchain_mcp_adapters.client import MultiServerMCPClient
 
         client = MultiServerMCPClient({
-            "my_tools": {
+            "lol_story_tools": {
                 "command": sys.executable,
                 "args": [str(C.HERE / "mcp_server.py")],
                 "transport": "stdio",
@@ -146,8 +170,8 @@ async def build_graph(use_mcp: bool = True):
         if hist:
             prompt = (
                 "아래 [이전 대화] 다음에 [새 질문] 이 왔다.\n"
-                "새 질문이 '그럼', '그거', '거기', '그건' 처럼 앞 대화를 가리키거나 생략된 말이 있으면, "
-                "이전 대화를 참고해 혼자 읽어도 뜻이 통하는 질문 한 문장으로 다시 써라.\n"
+                "새 질문이 '그럼', '그거', '걔', '그 형' 처럼 앞 대화를 가리키거나 챔피언 이름이 빠져 있으면, "
+                "이전 대화를 참고해 챔피언 이름을 넣어 혼자 읽어도 뜻이 통하는 질문 한 문장으로 다시 써라.\n"
                 "이미 완전한 질문이거나 인사 · 잡담이면 그대로 쓴다. 다시 쓴 질문 한 문장만 출력한다.\n\n"
                 f"[이전 대화]\n{hist}\n\n[새 질문]\n{q}"
             )
@@ -155,23 +179,43 @@ async def build_graph(use_mcp: bool = True):
             query = out[0].strip() if out and out[0].strip() else q
             if query != q:
                 print(f"[rewrite] {q}  →  {query}")
-        return {"query": query, "route": "", "docs": [], "sources": [], "tool_calls": [], "answer": ""}
+        champ = find_in_text(query, names) or find_in_text(q, names) or ""
+        if not champ and hist and state.get("last_champion"):
+            champ = state["last_champion"]          # "그럼 걔는?" 처럼 이름이 끝내 없으면 앞 챔피언
+            print(f"[champion] 이름 없음 → 앞 대화의 {champ}")
+        elif champ:
+            print(f"[champion] {champ}")
+        return {"query": query, "champion": champ, "last_champion": champ or state.get("last_champion", ""),
+                "route": "", "docs": [], "sources": [], "tool_calls": [], "answer": ""}
 
     async def classify(state: BotState):
-        cats = "\n".join(f"- {k}: {d}" for k, (_, d) in ROUTES.items())
-        shots = "\n".join(f'"{q}" → {r}' for q, r in CLASSIFY_EXAMPLES)
-        prompt = (f"사용자 메시지를 아래 분류 중 하나로 고른다. 분류 이름 한 단어만 출력한다.\n{cats}\n\n"
-                  f"예시:\n{shots}\n\n메시지: \"{state['query']}\"\n분류:")
-        out = (await gen.ainvoke(prompt)).content.strip()
-        found = [(out.find(k), k) for k in ROUTES if k in out]
-        route = min(found)[1] if found else "주제"
-        print(f"[classify] {route}   (모델 출력: {out[:20]!r})")
+        q, champ = state["query"], state.get("champion")
+        route, how = None, "키워드"
+        if champ and _has(q, FULL_WORDS):
+            route = "도구"
+        elif champ and _has(q, SUMMARY_WORDS):
+            route = "요약"
+        elif _has(q, LIST_WORDS):
+            route = "도구"
+        if not route:
+            cats = "\n".join(f"- {k}: {d}" for k, (_, d) in ROUTES.items())
+            shots = "\n".join(f'"{x}" → {r}' for x, r in CLASSIFY_EXAMPLES)
+            prompt = (f"사용자 메시지를 아래 분류 중 하나로 고른다. 분류 이름 한 단어만 출력한다.\n{cats}\n\n"
+                      f"예시:\n{shots}\n\n메시지: \"{q}\"\n분류:")
+            out = (await gen.ainvoke(prompt)).content.strip()
+            found = [(out.find(k), k) for k in ROUTES if k in out]
+            route = min(found)[1] if found else "주제"
+            how = f"모델 출력: {out[:20]!r}"
+        print(f"[classify] {route}   ({how})")
         return {"route": route}
 
     async def retrieve(state: BotState):
-        hits = await vs.asimilarity_search_with_score(state["query"], k=C.TOP_K)
+        champ = state.get("champion")
+        kw = {"filter": {"champion": champ}, "fetch_k": total} if champ else {}
+        hits = await vs.asimilarity_search_with_score(state["query"], k=C.TOP_K, **kw)
         docs = [{"content": d.page_content, "metadata": d.metadata, "score": float(s)} for d, s in hits]
-        print(f"[retrieve] {len(docs)}개: " + ", ".join(_source_line(d["metadata"]) for d in docs))
+        where = f"{champ} 청크 안에서" if champ else "전체에서"
+        print(f"[retrieve] {where} {len(docs)}개: " + ", ".join(_source_line(d["metadata"]) for d in docs))
         return {"docs": docs}
 
     async def generate(state: BotState):
@@ -188,17 +232,36 @@ async def build_graph(use_mcp: bool = True):
                     sources.append(line)
         return {"answer": answer, "sources": sources, "messages": [AIMessage(answer)]}
 
+    async def summarize(state: BotState):
+        champ = state.get("champion")
+        if not champ or champ not in stories:
+            ans = "어느 챔피언의 스토리를 요약할까요? 챔피언 이름을 넣어 다시 물어봐 주세요."
+            return {"answer": ans, "messages": [AIMessage(ans)]}
+        s = stories[champ]
+        text = s["text"][:C.SUMMARY_MAX_CHARS]
+        print(f"[summarize] {champ} 스토리 {len(s['text']):,}자 중 {len(text):,}자 사용")
+        ans = (await gen.ainvoke([SystemMessage(C.SUMMARY_SYSTEM),
+                                  HumanMessage(f"[스토리] ({champ})\n{text}")])).content.strip()
+        cut = "" if len(text) == len(s["text"]) else f", 앞 {len(text):,}자"
+        src = f"{s['source']} · {champ} 스토리 전체 ({len(s['text']):,}자{cut})"
+        return {"answer": ans, "sources": [src], "messages": [AIMessage(ans)]}
+
     async def pick_tool(state: BotState):
         if not picker:
             ans = "MCP 도구가 꺼져 있습니다. (--no-mcp 없이 실행하세요)"
             return Command(goto=END, update={"answer": ans, "messages": [AIMessage(ans)]})
-        msg = await picker.ainvoke([SystemMessage(TOOL_SYSTEM), HumanMessage(state["query"])])
-        calls = [{"name": c["name"], "args": c["args"]} for c in (msg.tool_calls or [])
-                 if c["name"] in tool_by_name]
-        if not calls:
-            print("[pick_tool] 도구를 고르지 못함 → general 로")
-            return Command(goto="general")
-        print(f"[pick_tool] {calls}")
+        champ, q = state.get("champion"), state["query"]
+        if champ and _has(q, FULL_WORDS) and "get_full_story" in tool_by_name:
+            calls = [{"name": "get_full_story", "args": {"champion": champ}}]
+            print(f"[pick_tool] 키워드로 결정 → {calls}")
+        else:
+            msg = await picker.ainvoke([SystemMessage(TOOL_SYSTEM), HumanMessage(q)])
+            calls = [{"name": c["name"], "args": c["args"]} for c in (msg.tool_calls or [])
+                     if c["name"] in tool_by_name]
+            if not calls:
+                print("[pick_tool] 도구를 고르지 못함 → general 로")
+                return Command(goto="general")
+            print(f"[pick_tool] {C.TOOL_MODEL} 선택 → {calls}")
         nxt = "approve" if any(c["name"] in DANGEROUS for c in calls) else "run_tools"
         return Command(goto=nxt, update={"tool_calls": calls})
 
@@ -221,18 +284,20 @@ async def build_graph(use_mcp: bool = True):
                     r = "\n".join(b.get("text", str(b)) if isinstance(b, dict) else str(b) for b in r)
             except Exception as e:  # noqa: BLE001
                 r = f"도구 오류: {e}"
-            print(f"   ↳ {r}")
-            results.append(str(r))
-        ans = "\n".join(results)
+            r = str(r)
+            print(f"   ↳ {r[:120]}{' …' if len(r) > 120 else ''}")
+            results.append(r)
+        ans = "\n\n".join(results)
         srcs = [f"🔧 MCP 도구 {c['name']}" for c in state["tool_calls"]]
-        return {"answer": ans, "sources": srcs, "messages": [AIMessage(ans)]}
+        # 기억에는 앞부분만 남긴다 (스토리 전체를 넣으면 다음 질문의 문맥이 넘친다)
+        return {"answer": ans, "sources": srcs, "messages": [AIMessage(ans[:300])]}
 
     async def help_node(state: BotState):
         ex = "\n".join(f"• {q}" for q in C.TOPIC_EXAMPLES)
         tl = ", ".join(tool_by_name) or "(MCP 꺼짐)"
-        ans = (f"저는 {C.BOT_NAME} 입니다. {C.TOPIC} 을(를) 찾아 근거와 함께 답해요.\n"
-               f"예시 질문:\n{ex}\n"
-               f"도구: {tl} — 예: '오늘 며칠이야?', '20000*3 계산해 줘', '내일 회의 메모해 줘'\n"
+        ans = (f"저는 {C.BOT_NAME} 입니다. 챔피언 {len(names)}명의 스토리를 찾아 근거와 함께 답해요.\n"
+               f"• 궁금한 점 묻기 · '요약해 줘' · '전체 보여 줘' 세 가지로 쓸 수 있어요.\n{ex}\n"
+               f"도구: {tl}\n"
                "같은 스레드에서 '그럼 …' 으로 이어 물을 수 있고, '검색 질문' 으로 근거만 볼 수 있어요.")
         return {"answer": ans, "messages": [AIMessage(ans)]}
 
@@ -251,6 +316,7 @@ async def build_graph(use_mcp: bool = True):
     g.add_node("classify", classify)
     g.add_node("retrieve", retrieve)
     g.add_node("generate", generate)
+    g.add_node("summarize", summarize)
     g.add_node("pick_tool", pick_tool, destinations=("approve", "run_tools", "general", END))
     g.add_node("approve", approve, destinations=("run_tools", END))
     g.add_node("run_tools", run_tools)
@@ -262,11 +328,12 @@ async def build_graph(use_mcp: bool = True):
     g.add_conditional_edges("classify", lambda s: ROUTES[s["route"]][0],
                             {node: node for node, _ in ROUTES.values()})
     g.add_edge("retrieve", "generate")
-    for n in ("generate", "run_tools", "help", "general"):
+    for n in ("generate", "summarize", "run_tools", "help", "general"):
         g.add_edge(n, END)
 
     graph = g.compile(checkpointer=MemorySaver())
     graph.vs = vs                      # '검색 질문' 용
+    graph.names = names
     graph.tool_names = list(tool_by_name)
     return graph
 
@@ -322,10 +389,12 @@ async def ask(graph, text: str, thread_id: str) -> Reply:
     text = text.strip()
     if text.startswith("검색 "):              # 근거만 보기
         q = text[3:].strip()
-        hits = await graph.vs.asimilarity_search_with_score(q, k=C.TOP_K)
+        champ = find_in_text(q, graph.names)
+        kw = {"filter": {"champion": champ}, "fetch_k": graph.vs.index.ntotal} if champ else {}
+        hits = await graph.vs.asimilarity_search_with_score(q, k=C.TOP_K, **kw)
         lines = [f"*{i}. {_source_line(d.metadata)}* (거리 {s:.3f})\n> {d.page_content[:200].replace(chr(10), ' ')}"
                  for i, (d, s) in enumerate(hits, 1)]
-        print("경로: 검색 전용")
+        print("경로: 검색 전용" + (f" ({champ} 청크 안에서)" if champ else ""))
         return Reply(answer=f"🔎 '{q}' 검색 결과 (답 생성 없음)\n" + "\n".join(lines), route="검색")
     return await _run(graph, {"messages": [HumanMessage(text)], "question": text}, thread_id)
 
@@ -343,7 +412,7 @@ async def main() -> None:
     args = ap.parse_args()
 
     graph = await build_graph(use_mcp=not args.no_mcp)
-    print(f"생성 {C.GEN_MODEL} · 임베딩 {C.EMBED_MODEL} · 도구 {C.TOOL_MODEL} · 인덱스 {C.INDEX}/")
+    print(f"생성 {C.GEN_MODEL} · 임베딩 {C.EMBED_MODEL} · 도구 {C.TOOL_MODEL} · 인덱스 {C.INDEX}/ (챔피언 {len(graph.names)}명)")
     print(f"MCP 도구: {graph.tool_names or '(꺼짐 --no-mcp)'}   위험 도구(승인 필요): {sorted(DANGEROUS)}")
     print("질문을 입력하세요. /new = 새 스레드, /quit = 종료\n")
 

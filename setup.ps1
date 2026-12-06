@@ -24,7 +24,7 @@ if (!(Test-Path .env)) {
 }
 if (!(Test-Path my_data)) {
     New-Item -ItemType Directory my_data | Out-Null
-    Write-Host "  my_data/ 를 만들었습니다 → RAG 자료(PDF · MD · TXT · CSV)를 넣으세요."
+    Write-Host "  my_data/ 를 만들었습니다 → 챔피언 스토리 파일(CSV · JSON · TXT · MD · PDF)을 넣으세요."
 }
 
 Write-Host ""

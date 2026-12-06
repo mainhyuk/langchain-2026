@@ -1,5 +1,6 @@
 """
 slack_agent_bot.py — 슬랙 @봇 멘션 → bot_graph → 같은 스레드에 답 + 📚 근거
+(스토리 전체처럼 긴 답은 여러 메시지로 나눠 같은 스레드에 보낸다)
 
   python slack_agent_bot.py            # MCP 도구 포함 (기본)
   python slack_agent_bot.py --no-mcp   # RAG 만
@@ -26,6 +27,23 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 MENTION = re.compile(r"<@[A-Z0-9]+>")
+LIMIT = 3500   # 슬랙 메시지 하나에 넣을 최대 글자 수 (스토리 전체는 여러 개로 나눠 보낸다)
+
+
+def pieces(text: str) -> list[str]:
+    units = []                                         # 문단 단위로, 너무 긴 문단은 LIMIT 로 자른다
+    for para in text.split("\n\n"):
+        units += [para[i:i + LIMIT] for i in range(0, len(para), LIMIT)] or [""]
+    out, cur = [], ""
+    for u in units:
+        if cur and len(cur) + 2 + len(u) > LIMIT:
+            out.append(cur)
+            cur = u
+        else:
+            cur = f"{cur}\n\n{u}" if cur else u
+    if cur.strip():
+        out.append(cur)
+    return out or [text]
 
 
 async def main() -> None:
@@ -74,7 +92,10 @@ async def main() -> None:
                     return
             if r.pending:
                 requester[thread_ts] = user
-        await say(text=r.text(), thread_ts=thread_ts)
+        parts = pieces(r.text())
+        for i, part in enumerate(parts, 1):
+            head = f"({i}/{len(parts)})\n" if len(parts) > 1 else ""
+            await say(text=head + part, thread_ts=thread_ts)
 
     @app.event("message")
     async def ignore_messages():   # 멘션이 아닌 일반 메시지는 무시 (경고 로그 방지)
