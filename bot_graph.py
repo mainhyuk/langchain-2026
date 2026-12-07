@@ -323,7 +323,7 @@ async def build_graph(use_mcp: bool = True, context_mode: str | None = None, gen
         # 질문을 자료 앞뒤에 두 번 둔다 → 긴 자료를 읽은 뒤에도 무엇을 묻는지 잊지 않게
         key = ""
         if mode == "hybrid" and state.get("quotes"):
-            key = "[핵심 문장] (질문과 가장 가까운 문장 — 먼저 여기서 답을 찾는다)\n" + \
+            key = "[핵심 문장] (검색으로 고른 참고용 문장. 답은 아래 [자료] 전체에서 찾는다)\n" + \
                   "\n".join(f"- {x}" for x in state["quotes"]) + "\n\n"
         msgs = [SystemMessage(C.RAG_SYSTEM),
                 HumanMessage(f"[질문]\n{q}\n\n{key}[자료]\n{ctx}\n\n{prev}[질문]\n{q}")]
