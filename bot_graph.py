@@ -281,7 +281,7 @@ async def build_graph(use_mcp: bool = True, context_mode: str | None = None, gen
             cur.append(j)
         if cur:
             groups.append(cur)
-        quotes = [sents[i] for i in sorted(top[:2])]
+        quotes = [sents[i] for i in top]                 # 질문과 가까운 순서
         return sents, groups, quotes
 
     def chunk_meta(champ: str, sentence: str) -> dict:
@@ -293,7 +293,7 @@ async def build_graph(use_mcp: bool = True, context_mode: str | None = None, gen
 
     async def retrieve(state: BotState):
         champ = state.get("champion")
-        if champ and champ in stories and mode == "sentences":
+        if champ and champ in stories and mode == "sentences":   # 문장만 골라서
             sents, groups, quotes = await focus(champ, state["query"])
             docs = []
             for g in groups:
@@ -309,7 +309,11 @@ async def build_graph(use_mcp: bool = True, context_mode: str | None = None, gen
             docs.sort(key=lambda d: d["metadata"].get("chunk_id", 0))
         where = f"{champ} 청크 안에서" if champ else "전체에서"
         print(f"[retrieve] {where} {len(docs)}개: " + ", ".join(_source_line(d["metadata"]) for d in docs))
-        return {"docs": docs, "quotes": []}
+        quotes = []
+        if champ and champ in stories and mode == "hybrid":   # 청크 전체 + 질문과 가장 가까운 문장을 따로 강조
+            _, _, quotes = await focus(champ, state["query"])
+            print(f"[focus] 핵심 문장 {len(quotes)}개: {quotes[0][:50] if quotes else ''} …")
+        return {"docs": docs, "quotes": quotes}
 
     async def generate(state: BotState):
         ctx = "\n\n".join(f"({_source_line(d['metadata'])})\n{d['content']}" for d in state["docs"])
@@ -317,13 +321,17 @@ async def build_graph(use_mcp: bool = True, context_mode: str | None = None, gen
         hist = _history(state, 4)
         prev = f"[이전 대화] (질문의 '그 형' · '걔' 같은 말이 누구인지는 여기서 찾는다)\n{hist}\n\n" if hist else ""
         # 질문을 자료 앞뒤에 두 번 둔다 → 긴 자료를 읽은 뒤에도 무엇을 묻는지 잊지 않게
+        key = ""
+        if mode == "hybrid" and state.get("quotes"):
+            key = "[핵심 문장] (질문과 가장 가까운 문장 — 먼저 여기서 답을 찾는다)\n" + \
+                  "\n".join(f"- {x}" for x in state["quotes"]) + "\n\n"
         msgs = [SystemMessage(C.RAG_SYSTEM),
-                HumanMessage(f"[질문]\n{q}\n\n[자료]\n{ctx}\n\n{prev}[질문]\n{q}")]
+                HumanMessage(f"[질문]\n{q}\n\n{key}[자료]\n{ctx}\n\n{prev}[질문]\n{q}")]
         answer = (await gen.ainvoke(msgs)).content.strip()
         shown, sources = answer, []
         if not not_found(answer):
             if state.get("quotes"):
-                shown += "\n\n📌 원문 (질문과 가장 가까운 문장)\n" + "\n".join(f"> {x}" for x in state["quotes"])
+                shown += "\n\n📌 원문 (질문과 가장 가까운 문장)\n" + "\n".join(f"> {x}" for x in state["quotes"][:2])
             for d in state["docs"]:
                 line = _doc_line(d)
                 if line not in sources:

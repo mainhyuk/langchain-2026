@@ -1,9 +1,9 @@
 """
 eval_cases.py — 틀리기 쉬운 질문 10개를 봇에 물어 자동 채점하고, 설정끼리 비교한다 (실험용)
 
-  python eval_cases.py                                  # 문맥 모드 chunks vs sentences 비교
+  python eval_cases.py                                  # 문맥 모드 chunks · sentences · hybrid 비교
   python eval_cases.py --modes sentences                # 한 가지만
-  python eval_cases.py --gen gemma3:4b,exaone3.5:7.8b   # 생성 모델 비교 (모델을 먼저 ollama pull)
+  python eval_cases.py --gen gemma3:4b,llama3.2:3b      # 생성 모델 비교 (모델 비교표)
 
 결과: experiments/eval_result.md (설정별 점수표 + 문항별 답) — 최종 보고서 «실험한 것» 에 쓴다.
 채점은 원문에서 확인한 핵심 낱말이 답에 있는지 · 틀린 내용이 없는지로 한다 (사람이 한 번 더 본다).
@@ -78,6 +78,19 @@ def cell(s: str, n: int = 120) -> str:
     return s[:n] + ("…" if len(s) > n else "")
 
 
+def gen_vram(model: str) -> str:
+    """ollama ps 에서 그 모델이 차지한 메모리 · GPU 비율"""
+    try:
+        out = subprocess.run(["ollama", "ps"], capture_output=True, text=True, timeout=20, encoding="utf-8").stdout
+    except Exception:  # noqa: BLE001
+        return "?"
+    for line in out.splitlines():
+        if line.startswith(model):
+            cols = line.split()
+            return f"{cols[2]} {cols[3]} · {cols[4]} {cols[5]}" if len(cols) > 5 else line
+    return "?"
+
+
 def env_info() -> str:
     lines = []
     for cmd in (["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], ["ollama", "ps"]):
@@ -112,23 +125,25 @@ async def run_one(mode: str, gen_model: str) -> list[dict]:
 
 async def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--modes", default="chunks,sentences")
+    ap.add_argument("--modes", default="chunks,sentences,hybrid")
     ap.add_argument("--gen", default=C.GEN_MODEL, help="생성 모델 (쉼표로 여러 개)")
     args = ap.parse_args()
 
-    results = {}
+    results, vram = {}, {}
     for gen_model in args.gen.split(","):
         for mode in args.modes.split(","):
             key = f"{mode} · {gen_model}"
             print(f"\n=== {key} ===")
             results[key] = await run_one(mode.strip(), gen_model.strip())
+            vram[key] = gen_vram(gen_model.strip())
 
     out = [f"# 평가 결과 — {datetime.now():%Y-%m-%d %H:%M}", "",
            f"임베딩 {C.EMBED_MODEL} · TOP_K {C.TOP_K} · SENT_TOP {C.SENT_TOP} · SENT_WINDOW {C.SENT_WINDOW} · "
-           f"CHUNK_SIZE {C.CHUNK_SIZE}", "", "## 점수", "", "| 설정 | 맞음 | 평균 시간 |", "|---|---|---|"]
+           f"CHUNK_SIZE {C.CHUNK_SIZE}", "", "## 점수 (자동 채점 — 문항별 답을 사람이 한 번 더 본다)", "",
+           "| 설정 (문맥 모드 · 생성 모델) | 맞음 | 평균 답 시간 | 생성 모델 메모리 (ollama ps) |", "|---|---|---|---|"]
     for key, rows in results.items():
         n_ok = sum(r["ok"] for r in rows)
-        out.append(f"| {key} | {n_ok}/{len(rows)} | {sum(r['sec'] for r in rows) / len(rows):.1f}초 |")
+        out.append(f"| {key} | {n_ok}/{len(rows)} | {sum(r['sec'] for r in rows) / len(rows):.1f}초 | {vram.get(key, '?')} |")
     out += ["", "## 문항별", ""]
     keys = list(results)
     out.append("| 문항 | 원문 근거 | " + " | ".join(keys) + " |")

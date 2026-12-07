@@ -38,6 +38,8 @@ SUMMARY_MAX_CHARS = 6000                          # 요약할 때 모델에 넣�
 # 질문에 챔피언이 있을 때 모델에 넘길 문맥
 #  "chunks"    : 그 챔피언 청크 TOP_K 개 (스토리 대부분, 2~3천 자)
 #  "sentences" : 그 챔피언 스토리에서 질문과 가장 가까운 문장 SENT_TOP 개 + 앞뒤 SENT_WINDOW 문장만 (짧고 집중됨)
+#  "hybrid"    : chunks 전체 + 그 앞에 질문과 가장 가까운 문장 SENT_TOP 개를 [핵심 문장] 으로 강조
+#  → python eval_cases.py 로 세 가지를 비교해 고른다 (experiments/eval_result.md)
 CONTEXT_MODE = (os.getenv("CONTEXT_MODE") or "sentences")
 SENT_TOP = 6
 SENT_WINDOW = 1
