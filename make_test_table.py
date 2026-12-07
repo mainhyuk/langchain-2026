@@ -4,7 +4,7 @@ make_test_table.py — bot_config.TEST_QUESTIONS 5개를 봇에 물어 README 7�
   python make_test_table.py              # 질문 5개 실행 → README.md 7번 표를 새 결과로 바꾼다
   python make_test_table.py --no-readme  # 표만 화면에 출력
 
-'맞나' 칸은 내 자료(원문)와 대조해서 직접 ○ / × 로 고친다.
+'답' 칸은 내 자료(원문)와 대조해서 직접 ○ / × 로 고친다.
 (근거는 맞는데 답이 틀림 → 생성 문제 / 근거부터 엉뚱함 → 검색 문제)
 """
 import argparse
@@ -18,7 +18,7 @@ from bot_graph import ask, build_graph, not_found, resume
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-HEADER = ("| # | 질문 종류 | 질문 | 봇의 답 (한 줄 요약) | 📚 근거 (봇이 보여 준 것) | 맞나 | 메모 |\n"
+HEADER = ("| # | 질문 종류 | 질문 | 봇의 답 (한 줄 요약) | 📚 근거 (봇이 보여 준 것) | 답 | 메모 |\n"
           "|---|---|---|---|---|---|---|")
 
 
@@ -60,7 +60,7 @@ async def main() -> None:
         pat = re.compile(r"^\| # \| 질문 종류 \|.*?(?=\n(?!\|)|\Z)", re.S | re.M)
         if pat.search(text):
             readme.write_text(pat.sub(lambda _: table, text, count=1), encoding="utf-8")
-            print("\n✅ README.md 7번 테스트표를 바꿨습니다. '맞나' 칸을 원문과 대조해 고치세요.")
+            print("\n✅ README.md 7번 테스트표를 바꿨습니다. '답' 칸을 원문과 대조해 고치세요.")
         else:
             print("\n⚠️ README.md 에서 테스트표를 찾지 못했습니다. 위 표를 직접 붙여 넣으세요.")
 
