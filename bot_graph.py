@@ -113,7 +113,17 @@ def _source_line(meta: dict) -> str:
         s += f" {meta['row']}행"
     if meta.get("title") and norm(meta["title"]) != norm(champ):
         s += f" · {meta['title']}"
+    if meta.get("region"):
+        s += f" ({meta['region']})"
+    if meta.get("part"):
+        s += f" · 조각 {meta['part']}"
     return s
+
+
+def _doc_line(d: dict) -> str:
+    """근거 한 줄 = 출처 + 그 조각의 첫 구절 (원문과 대조하기 쉽게)"""
+    body = d["content"].split("] ", 1)[-1].replace("\n", " ").strip()
+    return f"{_source_line(d['metadata'])} — “{body[:40]}…”"
 
 
 def _has(text: str, words) -> bool:
@@ -227,7 +237,7 @@ async def build_graph(use_mcp: bool = True):
         sources = []
         if C.NOT_FOUND.rstrip(".") not in answer:
             for d in state["docs"]:
-                line = _source_line(d["metadata"])
+                line = _doc_line(d)
                 if line not in sources:
                     sources.append(line)
         return {"answer": answer, "sources": sources, "messages": [AIMessage(answer)]}

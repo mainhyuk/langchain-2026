@@ -37,11 +37,30 @@ def norm(name: str) -> str:
     return re.sub(r"[\s\W_]+", "", str(name)).lower()
 
 
-def find_in_text(text: str, names) -> str | None:
-    """질문 안에 들어 있는 챔피언 이름 (가장 긴 것). '리신이 왜…' → '리 신'"""
-    t = norm(text)
-    hits = [n for n in names if len(norm(n)) >= 2 and norm(n) in t]
-    return max(hits, key=lambda n: len(norm(n))) if hits else None
+# 짧은 이름('진' · '오른' · '바이')이 '진짜' · '오른쪽' · '바이러스' 에 걸리지 않도록, 두 글자 이하 이름은
+# 낱말 그대로이거나 뒤에 조사가 붙은 경우만 챔피언으로 본다
+PARTICLES = ("", "이", "가", "은", "는", "을", "를", "의", "에", "에게", "한테", "도", "만", "랑", "이랑",
+             "와", "과", "아", "야", "이야", "이고", "이가", "님", "이는", "이의", "이를", "이랑은", "꺼", "거")
+
+
+def find_in_text(text: str, names, aliases: dict | None = None) -> str | None:
+    """질문 안에 들어 있는 챔피언 이름 (가장 긴 것). '리신이 왜…' → '리 신', '누누 스토리' → '누누와 윌럼프'"""
+    names = list(names)
+    table = {norm(n): n for n in names}
+    for a, target in (aliases if aliases is not None else getattr(C, "ALIASES", {})).items():
+        if target in names:
+            table.setdefault(norm(a), target)
+    whole = norm(text)
+    tokens = [norm(w) for w in re.split(r"[\s,.!?~·]+", text) if norm(w)]
+    words = set(tokens) | {a + b for a, b in zip(tokens, tokens[1:])}   # '리 신이' → '리신이'
+    hits = []
+    for key, name in table.items():
+        if len(key) >= 3:
+            if key in whole:
+                hits.append((len(key), name))
+        elif any(w.startswith(key) and w[len(key):] in PARTICLES for w in words):
+            hits.append((len(key), name))
+    return max(hits)[1] if hits else None
 
 
 def lookup(name: str, names) -> str | None:
@@ -87,20 +106,23 @@ def records_to_docs(records: list[dict], source: str, fallback_name: str, pos_ke
     name_col = _key(keys, C.NAME_KEYS)
     lens = {k: sum(len(_as_text(r.get(k))) for r in records) for k in keys if k != name_col}
     text_col = max(lens, key=lens.get) if lens else None
-    title_col = _key([k for k in keys if k not in (name_col, text_col)], ["제목", "부제", "칭호", "title", "subtitle"])
+    title_col = _key([k for k in keys if k not in (name_col, text_col)],
+                     ["제목", "부제", "칭호", "타이틀", "title", "subtitle"])
+    region_col = _key(keys, ["지역", "출신", "region", "faction"])
     docs = []
-    for i, r in enumerate(records, 2 if pos_key == "row" else 0):
+    for i, r in enumerate(records, 2 if pos_key == "row" else 1):
         story = _as_text(r.get(text_col)) if text_col else ""
         if not story:
             continue
         champ = _as_text(r.get(name_col)) if name_col else fallback_name
         meta = {"source": source, "champion": champ or fallback_name, pos_key: i}
-        if title_col and _as_text(r.get(title_col)):
-            meta["title"] = _as_text(r.get(title_col))[:60]
-        # 칭호 · 지역처럼 짧은 열은 스토리 앞에 '열: 값' 으로 붙여 검색되게 한다
-        extras = [f"{k}: {_as_text(r.get(k))}" for k in keys
-                  if k not in (name_col, text_col) and 0 < len(_as_text(r.get(k))) <= 100]
-        body = ("\n".join(extras) + "\n\n" + story) if extras else story
+        title = _as_text(r.get(title_col)) if title_col else ""
+        if title and norm(title) != norm(champ):
+            meta["title"] = title[:60]
+        if region_col and _as_text(r.get(region_col)):
+            raw = _as_text(r.get(region_col))
+            meta["region"] = C.REGION_NAMES.get(raw.lower(), raw)
+        body = story
         docs.append(Document(page_content=body, metadata=meta))
     return docs
 
@@ -212,7 +234,10 @@ def stories_of(docs: list[Document]) -> dict:
     out: dict[str, dict] = {}
     for d in docs:
         champ = d.metadata["champion"]
-        s = out.setdefault(champ, {"source": d.metadata["source"], "text": ""})
+        if champ not in out:
+            head = "\n".join(f"{k}: {d.metadata[m]}" for k, m in (("칭호", "title"), ("지역", "region")) if d.metadata.get(m))
+            out[champ] = {"source": d.metadata["source"], "text": head}
+        s = out[champ]
         s["text"] = (s["text"] + "\n\n" + d.page_content).strip()
     return out
 
@@ -223,10 +248,18 @@ def split(docs: list[Document]) -> list[Document]:
         separators=["\n\n", "\n", ". ", "다. ", " ", ""],
     )
     chunks = splitter.split_documents(docs)
+    total: dict[str, int] = {}
+    for c in chunks:
+        total[c.metadata["champion"]] = total.get(c.metadata["champion"], 0) + 1
+    seen: dict[str, int] = {}
     for i, c in enumerate(chunks):
+        champ = c.metadata["champion"]
+        seen[champ] = seen.get(champ, 0) + 1
+        c.metadata["part"] = f"{seen[champ]}/{total[champ]}"        # 그 챔피언 스토리의 몇 번째 조각인지
         c.metadata["chunk_id"] = i
-        # 청크마다 챔피언 이름을 앞에 붙여 '리 신 …' 질문이 그 챔피언 청크와 가깝게 한다
-        c.page_content = f"[{c.metadata['champion']}] {c.page_content}"
+        # 청크마다 [챔피언 · 칭호 · 지역] 을 앞에 붙여 '리 신 …' · '아이오니아 …' 질문이 그 청크와 가깝게 한다
+        head = " · ".join(x for x in (c.metadata["champion"], c.metadata.get("title"), c.metadata.get("region")) if x)
+        c.page_content = f"[{head}] {c.page_content}"
     return chunks
 
 
@@ -270,7 +303,7 @@ def main() -> None:
 
     if args.show:
         show(chunks)
-        print("→ metadata 의 source · champion · row · title 이 슬랙 답의 «📚 근거» 가 됩니다. 괜찮으면 --show 없이 다시.")
+        print("→ metadata 의 source · champion · item/row · title · region 이 슬랙 답의 «📚 근거» 가 됩니다. 괜찮으면 --show 없이 다시.")
         return
 
     from langchain_community.vectorstores import FAISS
