@@ -61,6 +61,9 @@ DANGEROUS = {"save_note", "delete_note"}   # ③ 실행 전에 슬랙에서 '@�
 FULL_WORDS = ["전체", "풀버전", "풀 버전", "풀로", "원문", "전문", "다 보여", "전부 보여", "통째로"]
 SUMMARY_WORDS = ["요약", "줄거리", "간단히", "짧게", "한줄", "한 줄", "세줄", "세 줄"]
 LIST_WORDS = ["챔피언 목록", "챔피언 리스트", "어떤 챔피언", "챔피언 뭐 있", "챔피언 몇 명"]
+# 앞 대화를 가리키는 말 — 이게 있고 챔피언 이름이 없을 때만 질문을 다시 쓰고 앞 챔피언을 이어받는다
+FOLLOW_WORDS = ["그럼", "그러면", "그거", "그건", "그게", "그걸", "걔", "얘", "그 사람", "그 형", "그 동생",
+                "그녀", "그는", "그의", "그가", "거기", "그때", "그 뒤", "그 후", "그다음", "그 다음", "그래서", "또"]
 
 CLASSIFY_EXAMPLES = [
     ("리 신이 눈이 먼 이유가 뭐야?", "주제"),
@@ -177,24 +180,25 @@ async def build_graph(use_mcp: bool = True):
         q = state["question"]
         hist = _history(state)
         query = q
-        if hist:
+        champ, how = find_in_text(q, names) or "", ""
+        follow = bool(hist) and not champ and _has(q, FOLLOW_WORDS)
+        if follow:                                  # "그럼 그 형은?" 처럼 앞 대화를 가리킬 때만 다시 쓴다
             prompt = (
                 "아래 [이전 대화] 다음에 [새 질문] 이 왔다.\n"
-                "새 질문이 '그럼', '그거', '걔', '그 형' 처럼 앞 대화를 가리키거나 챔피언 이름이 빠져 있으면, "
-                "이전 대화를 참고해 챔피언 이름을 넣어 혼자 읽어도 뜻이 통하는 질문 한 문장으로 다시 써라.\n"
-                "이미 완전한 질문이거나 인사 · 잡담이면 그대로 쓴다. 다시 쓴 질문 한 문장만 출력한다.\n\n"
+                "새 질문의 '그럼', '그거', '걔', '그 형' 같은 말이 이전 대화의 무엇을 가리키는지 찾아, "
+                "챔피언 이름을 넣어 혼자 읽어도 뜻이 통하는 질문 한 문장으로 다시 써라.\n"
+                "새 질문이 묻는 내용은 바꾸지 않는다. 다시 쓴 질문 한 문장만 출력한다.\n\n"
                 f"[이전 대화]\n{hist}\n\n[새 질문]\n{q}"
             )
             out = (await gen.ainvoke(prompt)).content.strip().strip('"').splitlines()
             query = out[0].strip() if out and out[0].strip() else q
             if query != q:
                 print(f"[rewrite] {q}  →  {query}")
-        champ = find_in_text(query, names) or find_in_text(q, names) or ""
-        if not champ and hist and state.get("last_champion"):
-            champ = state["last_champion"]          # "그럼 걔는?" 처럼 이름이 끝내 없으면 앞 챔피언
-            print(f"[champion] 이름 없음 → 앞 대화의 {champ}")
-        elif champ:
-            print(f"[champion] {champ}")
+            champ = find_in_text(query, names) or ""
+            if not champ and state.get("last_champion"):
+                champ, how = state["last_champion"], " (앞 대화에서 이어받음)"   # 다시 써도 이름이 없으면
+        if champ:
+            print(f"[champion] {champ}{how}")
         return {"query": query, "champion": champ, "last_champion": champ or state.get("last_champion", ""),
                 "route": "", "docs": [], "sources": [], "tool_calls": [], "answer": ""}
 
@@ -224,6 +228,8 @@ async def build_graph(use_mcp: bool = True):
         kw = {"filter": {"champion": champ}, "fetch_k": total} if champ else {}
         hits = await vs.asimilarity_search_with_score(state["query"], k=C.TOP_K, **kw)
         docs = [{"content": d.page_content, "metadata": d.metadata, "score": float(s)} for d, s in hits]
+        if champ:                                   # 한 챔피언의 조각이면 스토리 순서대로 놓아 읽기 쉽게
+            docs.sort(key=lambda d: d["metadata"].get("chunk_id", 0))
         where = f"{champ} 청크 안에서" if champ else "전체에서"
         print(f"[retrieve] {where} {len(docs)}개: " + ", ".join(_source_line(d["metadata"]) for d in docs))
         return {"docs": docs}
