@@ -121,7 +121,7 @@ copy .env.example .env
 
 | 파일 | 어디서 받나 | 형식 | 분량 |
 |---|---|---|---|
-| `lol_lore_all.json` | [League of Legends Universe](https://universe.leagueoflegends.com/ko_KR/) 챔피언 페이지를 직접 크롤링 | JSON (`이름` · `타이틀` · `지역` · `배경이야기`) | 챔피언 174명 · 약 39.8만 자 (평균 2,287자 · 가장 긴 것 6,709자) → 청크 718개 |
+| `lol_lore_all.json` | [League of Legends Universe](https://universe.leagueoflegends.com/ko_KR/) 챔피언 페이지를 직접 크롤링 | JSON (`이름` · `타이틀` · `지역` · `배경이야기`) | 챔피언 174명 · 약 39.8만 자 (평균 2,287자 · 가장 긴 것 6,709자) → 청크 721개 |
 
 ## 6. 한계와 개선 방향
 
