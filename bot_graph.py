@@ -9,7 +9,7 @@ bot_graph.py — 봇의 두뇌 (LangGraph 분기 그래프 + RAG + MCP 도구 + 
 
 그래프:
   START → prepare ──→ classify ─┬─ 주제   → retrieve(그 챔피언 청크만) → generate → END
-   (이어 묻기 풀어 쓰기 ·        ├─ 요약   → summarize(스토리 전체 → 요약) → END
+   (이어 묻기 처리 ·             ├─ 요약   → summarize(스토리 전체 → 요약) → END
     챔피언 이름 찾기)            ├─ 도구   → pick_tool ─┬─ 위험 도구 → approve ⏸ ─(승인)→ run_tools → END
                                 │                      └─ 안전 도구 ───────────────→ run_tools → END
                                 ├─ 도움말 → help → END
@@ -18,6 +18,7 @@ bot_graph.py — 봇의 두뇌 (LangGraph 분기 그래프 + RAG + MCP 도구 + 
 import argparse
 import asyncio
 import json
+import re
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
 import bot_config as C
-from build_my_index import find_in_text, norm
+from build_my_index import find_in_text, norm, split_sentences
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -85,7 +86,8 @@ CLASSIFY_EXAMPLES = [
 class BotState(TypedDict, total=False):
     messages: Annotated[list, add_messages]   # 스레드별 대화 기억 (thread_id = 슬랙 스레드)
     question: str                             # 이번에 받은 원래 질문
-    query: str                                # 이어 묻기를 풀어 쓴 질문 (검색 · 분류에 씀)
+    query: str                                # 검색 · 분류에 쓰는 질문
+    quotes: list                              # 📌 원문 (문장 집중 모드에서 질문과 가장 가까운 문장)
     champion: str                             # 이번 질문의 챔피언 ("" = 없음)
     last_champion: str                        # 이 스레드에서 마지막으로 나온 챔피언 ("그럼 걔는…" 용)
     route: str
@@ -129,16 +131,55 @@ def _doc_line(d: dict) -> str:
     return f"{_source_line(d['metadata'])} — “{body[:40]}…”"
 
 
+def not_found(answer: str) -> bool:
+    return any(h in answer for h in [C.NOT_FOUND.rstrip("."), *C.NOT_FOUND_HINTS])
+
+
 def _has(text: str, words) -> bool:
     t = text.replace(" ", "")
     return any(w.replace(" ", "") in t for w in words)
 
 
+def log_to_file(name: str = "bot") -> None:
+    """화면에 찍히는 내용을 logs/<name>.log 에도 남긴다 (나중에 틀린 답의 원인을 찾을 때)"""
+    from datetime import datetime
+
+    (C.HERE / "logs").mkdir(exist_ok=True)
+    f = open(C.HERE / "logs" / f"{name}.log", "a", encoding="utf-8")
+    f.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
+    screen = sys.stdout
+
+    class Tee:
+        def write(self, s):
+            screen.write(s)
+            f.write(s)
+            f.flush()
+            return len(s)
+
+        def flush(self):
+            screen.flush()
+
+        def __getattr__(self, k):
+            return getattr(screen, k)
+
+    sys.stdout = Tee()
+
+
+def _qtext(q: str) -> str:
+    """qwen3-embedding 은 질문 쪽에 지시문을 붙이면 검색이 조금 더 정확해진다"""
+    if C.EMBED_MODEL.startswith("qwen3-embedding"):
+        return f"Instruct: Given a question about a game character's story, retrieve passages that answer it\nQuery: {q}"
+    return q
+
+
 # ─────────────────────────────────────────────
 # 그래프 만들기
 # ─────────────────────────────────────────────
-async def build_graph(use_mcp: bool = True):
-    gen = ChatOllama(model=C.GEN_MODEL, base_url=C.OLLAMA_URL, temperature=0, num_ctx=C.NUM_CTX)
+async def build_graph(use_mcp: bool = True, context_mode: str | None = None, gen_model: str | None = None):
+    import numpy as np
+
+    mode = context_mode or C.CONTEXT_MODE
+    gen = ChatOllama(model=gen_model or C.GEN_MODEL, base_url=C.OLLAMA_URL, temperature=0, num_ctx=C.NUM_CTX)
 
     # ── 인덱스 · 스토리 ──
     from langchain_community.vectorstores import FAISS
@@ -152,8 +193,12 @@ async def build_graph(use_mcp: bool = True):
         built_with = json.loads(info.read_text(encoding="utf-8")).get("embed_model")
         if built_with and built_with != C.EMBED_MODEL:
             print(f"⚠️ 인덱스는 {built_with} 로 만들었는데 지금 임베딩은 {C.EMBED_MODEL} 입니다 → 검색이 깨집니다.")
-    vs = FAISS.load_local(str(idx), OllamaEmbeddings(model=C.EMBED_MODEL, base_url=C.OLLAMA_URL),
-                          allow_dangerous_deserialization=True)
+    emb = OllamaEmbeddings(model=C.EMBED_MODEL, base_url=C.OLLAMA_URL)
+    vs = FAISS.load_local(str(idx), emb, allow_dangerous_deserialization=True)
+    champ_chunks: dict[str, list] = {}                  # 챔피언 → 청크 목록 (근거 줄 만들 때)
+    for d in vs.docstore._dict.values():
+        champ_chunks.setdefault(d.metadata.get("champion", ""), []).append(d)
+    sent_cache: dict[str, tuple] = {}                    # 챔피언 → (문장들, 문장 벡터)
     stories_path = idx / "stories.json"
     stories = json.loads(stories_path.read_text(encoding="utf-8")) if stories_path.exists() else {}
     names = list(stories)
@@ -182,25 +227,18 @@ async def build_graph(use_mcp: bool = True):
         query = q
         champ, how = find_in_text(q, names) or "", ""
         follow = bool(hist) and not champ and _has(q, FOLLOW_WORDS)
-        if follow:                                  # "그럼 그 형은?" 처럼 앞 대화를 가리킬 때만 다시 쓴다
-            prompt = (
-                "아래 [이전 대화] 다음에 [새 질문] 이 왔다.\n"
-                "새 질문의 '그럼', '그거', '걔', '그 형' 같은 말이 이전 대화의 무엇을 가리키는지 찾아, "
-                "챔피언 이름을 넣어 혼자 읽어도 뜻이 통하는 질문 한 문장으로 다시 써라.\n"
-                "새 질문이 묻는 내용은 바꾸지 않는다. 다시 쓴 질문 한 문장만 출력한다.\n\n"
-                f"[이전 대화]\n{hist}\n\n[새 질문]\n{q}"
-            )
-            out = (await gen.ainvoke(prompt)).content.strip().strip('"').splitlines()
-            query = out[0].strip() if out and out[0].strip() else q
-            if query != q:
-                print(f"[rewrite] {q}  →  {query}")
-            champ = find_in_text(query, names) or ""
-            if not champ and state.get("last_champion"):
-                champ, how = state["last_champion"], " (앞 대화에서 이어받음)"   # 다시 써도 이름이 없으면
+        if follow:
+            # "그럼 그 형은?" — 질문을 모델로 다시 쓰면 뜻이 바뀌는 일이 있어(테스트표 3번) 다시 쓰지 않는다.
+            # 앞 대화의 챔피언만 이어받아 그 스토리 안에서 찾고, 답을 만들 때 앞 대화를 함께 넘긴다
+            prev = next((str(m.content) for m in reversed(state.get("messages", [])[:-1])
+                         if isinstance(m, HumanMessage)), "")
+            champ = find_in_text(prev, names) or state.get("last_champion", "")
+            how = " (앞 대화에서 이어받음)"
+            print(f"[follow] 앞 질문: {prev}")
         if champ:
             print(f"[champion] {champ}{how}")
         return {"query": query, "champion": champ, "last_champion": champ or state.get("last_champion", ""),
-                "route": "", "docs": [], "sources": [], "tool_calls": [], "answer": ""}
+                "route": "", "docs": [], "quotes": [], "sources": [], "tool_calls": [], "answer": ""}
 
     async def classify(state: BotState):
         q, champ = state["query"], state.get("champion")
@@ -223,30 +261,74 @@ async def build_graph(use_mcp: bool = True):
         print(f"[classify] {route}   ({how})")
         return {"route": route}
 
+    async def focus(champ: str, query: str):
+        """그 챔피언 스토리에서 질문과 가장 가까운 문장 SENT_TOP 개 + 앞뒤 SENT_WINDOW 문장 → 이어진 덩어리들"""
+        if champ not in sent_cache:
+            sents = split_sentences(stories[champ]["text"])
+            vecs = np.array(await emb.aembed_documents(sents), dtype="float32")
+            vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9
+            sent_cache[champ] = (sents, vecs)
+        sents, vecs = sent_cache[champ]
+        qv = np.array(await emb.aembed_query(_qtext(query)), dtype="float32")
+        scores = vecs @ (qv / (np.linalg.norm(qv) + 1e-9))
+        top = [int(i) for i in np.argsort(-scores)[:C.SENT_TOP]]
+        keep = sorted({j for i in top for j in range(max(0, i - C.SENT_WINDOW), min(len(sents), i + C.SENT_WINDOW + 1))})
+        groups, cur = [], []
+        for j in keep:
+            if cur and j != cur[-1] + 1:
+                groups.append(cur)
+                cur = []
+            cur.append(j)
+        if cur:
+            groups.append(cur)
+        quotes = [sents[i] for i in sorted(top[:2])]
+        return sents, groups, quotes
+
+    def chunk_meta(champ: str, sentence: str) -> dict:
+        key = re.sub(r"\s+", "", sentence)[:20]
+        for d in champ_chunks.get(champ, []):
+            if key in re.sub(r"\s+", "", d.page_content):
+                return dict(d.metadata)
+        return {"source": stories[champ]["source"], "champion": champ}
+
     async def retrieve(state: BotState):
         champ = state.get("champion")
+        if champ and champ in stories and mode == "sentences":
+            sents, groups, quotes = await focus(champ, state["query"])
+            docs = []
+            for g in groups:
+                text = " ".join(sents[i] for i in g)
+                docs.append({"content": f"[{champ}] {text}", "metadata": chunk_meta(champ, sents[g[0]])})
+            print(f"[retrieve] {champ} 스토리 {len(sents)}문장 중 {sum(len(g) for g in groups)}문장 "
+                  f"({len(groups)}덩어리, {sum(len(d['content']) for d in docs):,}자)")
+            return {"docs": docs, "quotes": quotes}
         kw = {"filter": {"champion": champ}, "fetch_k": total} if champ else {}
-        hits = await vs.asimilarity_search_with_score(state["query"], k=C.TOP_K, **kw)
+        hits = await vs.asimilarity_search_with_score(_qtext(state["query"]), k=C.TOP_K, **kw)
         docs = [{"content": d.page_content, "metadata": d.metadata, "score": float(s)} for d, s in hits]
         if champ:                                   # 한 챔피언의 조각이면 스토리 순서대로 놓아 읽기 쉽게
             docs.sort(key=lambda d: d["metadata"].get("chunk_id", 0))
         where = f"{champ} 청크 안에서" if champ else "전체에서"
         print(f"[retrieve] {where} {len(docs)}개: " + ", ".join(_source_line(d["metadata"]) for d in docs))
-        return {"docs": docs}
+        return {"docs": docs, "quotes": []}
 
     async def generate(state: BotState):
-        ctx = "\n\n".join(f"[{i}] ({_source_line(d['metadata'])})\n{d['content']}"
-                          for i, d in enumerate(state["docs"], 1))
+        ctx = "\n\n".join(f"({_source_line(d['metadata'])})\n{d['content']}" for d in state["docs"])
+        q = state["question"]
+        hist = _history(state, 4)
+        prev = f"[이전 대화] (질문의 '그 형' · '걔' 같은 말이 누구인지는 여기서 찾는다)\n{hist}\n\n" if hist else ""
+        # 질문을 자료 앞뒤에 두 번 둔다 → 긴 자료를 읽은 뒤에도 무엇을 묻는지 잊지 않게
         msgs = [SystemMessage(C.RAG_SYSTEM),
-                HumanMessage(f"[자료]\n{ctx}\n\n[질문]\n{state['query']}")]
+                HumanMessage(f"[질문]\n{q}\n\n[자료]\n{ctx}\n\n{prev}[질문]\n{q}")]
         answer = (await gen.ainvoke(msgs)).content.strip()
-        sources = []
-        if C.NOT_FOUND.rstrip(".") not in answer:
+        shown, sources = answer, []
+        if not not_found(answer):
+            if state.get("quotes"):
+                shown += "\n\n📌 원문 (질문과 가장 가까운 문장)\n" + "\n".join(f"> {x}" for x in state["quotes"])
             for d in state["docs"]:
                 line = _doc_line(d)
                 if line not in sources:
                     sources.append(line)
-        return {"answer": answer, "sources": sources, "messages": [AIMessage(answer)]}
+        return {"answer": shown, "sources": sources, "messages": [AIMessage(answer)]}
 
     async def summarize(state: BotState):
         champ = state.get("champion")
@@ -349,6 +431,8 @@ async def build_graph(use_mcp: bool = True):
 
     graph = g.compile(checkpointer=MemorySaver())
     graph.vs = vs                      # '검색 질문' 용
+    graph.mode = mode
+    graph.gen_model = gen_model or C.GEN_MODEL
     graph.names = names
     graph.tool_names = list(tool_by_name)
     return graph
@@ -407,7 +491,7 @@ async def ask(graph, text: str, thread_id: str) -> Reply:
         q = text[3:].strip()
         champ = find_in_text(q, graph.names)
         kw = {"filter": {"champion": champ}, "fetch_k": graph.vs.index.ntotal} if champ else {}
-        hits = await graph.vs.asimilarity_search_with_score(q, k=C.TOP_K, **kw)
+        hits = await graph.vs.asimilarity_search_with_score(_qtext(q), k=C.TOP_K, **kw)
         lines = [f"*{i}. {_source_line(d.metadata)}* (거리 {s:.3f})\n> {d.page_content[:200].replace(chr(10), ' ')}"
                  for i, (d, s) in enumerate(hits, 1)]
         print("경로: 검색 전용" + (f" ({champ} 청크 안에서)" if champ else ""))
@@ -427,8 +511,9 @@ async def main() -> None:
     ap.add_argument("--no-mcp", action="store_true", help="RAG 만 확인 (MCP 도구 끔)")
     args = ap.parse_args()
 
+    log_to_file("terminal")
     graph = await build_graph(use_mcp=not args.no_mcp)
-    print(f"생성 {C.GEN_MODEL} · 임베딩 {C.EMBED_MODEL} · 도구 {C.TOOL_MODEL} · 인덱스 {C.INDEX}/ (챔피언 {len(graph.names)}명)")
+    print(f"문맥 모드 {graph.mode} · 생성 {C.GEN_MODEL} · 임베딩 {C.EMBED_MODEL} · 도구 {C.TOOL_MODEL} · 인덱스 {C.INDEX}/ (챔피언 {len(graph.names)}명)")
     print(f"MCP 도구: {graph.tool_names or '(꺼짐 --no-mcp)'}   위험 도구(승인 필요): {sorted(DANGEROUS)}")
     print("질문을 입력하세요. /new = 새 스레드, /quit = 종료\n")
 

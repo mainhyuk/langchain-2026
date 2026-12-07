@@ -13,7 +13,7 @@ import re
 import sys
 
 import bot_config as C
-from bot_graph import ask, build_graph, resume
+from bot_graph import ask, build_graph, not_found, resume
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -44,7 +44,7 @@ async def main() -> None:
         prev = thread
 
         if "없" in kind:
-            ok = "○ (찾지 못했다고 함)" if C.NOT_FOUND.rstrip(".") in r.answer else "× (지어냄)"
+            ok = "○ (찾지 못했다고 함)" if not_found(r.answer) else "× (지어냄)"
         else:
             ok = "○ / ×"
         rows.append(f"| {i} | {kind} | {cell(q, 60)} | {cell(r.answer)} | "

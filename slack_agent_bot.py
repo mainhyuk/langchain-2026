@@ -21,7 +21,7 @@ from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
 
 import bot_config  # noqa: F401  (.env 읽기)
-from bot_graph import ask, build_graph, pending_of, resume
+from bot_graph import ask, build_graph, log_to_file, pending_of, resume
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -55,8 +55,9 @@ async def main() -> None:
     if not bot_token or not app_token:
         sys.exit("❌ .env 에 SLACK_BOT_TOKEN · SLACK_APP_TOKEN 을 넣으세요.")
 
+    log_to_file("slack")                # 화면 출력을 logs/slack.log 에도 남긴다
     graph = await build_graph(use_mcp=not args.no_mcp)
-    print(f"MCP 도구: {graph.tool_names or '(꺼짐 --no-mcp)'}")
+    print(f"문맥 모드: {graph.mode} · MCP 도구: {graph.tool_names or '(꺼짐 --no-mcp)'}")
     app = AsyncApp(token=bot_token)
     requester: dict[str, str] = {}     # 스레드 → 승인 요청을 만든 사람
     lock = asyncio.Lock()              # 작은 PC 에서 모델 동시 호출을 막는다
@@ -92,6 +93,7 @@ async def main() -> None:
                     return
             if r.pending:
                 requester[thread_ts] = user
+        print("🤖 " + r.text().replace("\n", "\n   "))
         parts = pieces(r.text())
         for i, part in enumerate(parts, 1):
             head = f"({i}/{len(parts)})\n" if len(parts) > 1 else ""

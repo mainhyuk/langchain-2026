@@ -14,6 +14,7 @@ metadata 의 source · champion · page · row · title 이 슬랙 답의 «📚
 """
 import argparse
 import csv
+import html
 import json
 import re
 import sys
@@ -90,6 +91,21 @@ def _key(keys, wanted) -> str | None:
     return None
 
 
+def clean_text(s: str) -> str:
+    """크롤링 찌꺼기 정리: HTML 엔티티(&nbsp; 등) · 붙어 버린 문장 사이 띄어쓰기 · 빈 줄"""
+    s = html.unescape(s).replace("\xa0", " ")
+    s = re.sub(r"([.!?…])(?=[가-힣A-Za-z\"“‘'\[])", r"\1 ", s)   # '버렸다.야스오' → '버렸다. 야스오'
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n\s*\n+", "\n\n", s)
+    return s.strip()
+
+
+def split_sentences(text: str) -> list[str]:
+    """스토리 → 문장 목록 (문장 단위 집중 검색용)"""
+    parts = re.split(r"(?<=[.!?…])\s+|\n+", clean_text(text))
+    return [p.strip() for p in parts if len(p.strip()) >= 8]
+
+
 def _as_text(v) -> str:
     if isinstance(v, list):
         return "\n\n".join(_as_text(x) for x in v)
@@ -111,7 +127,7 @@ def records_to_docs(records: list[dict], source: str, fallback_name: str, pos_ke
     region_col = _key(keys, ["지역", "출신", "region", "faction"])
     docs = []
     for i, r in enumerate(records, 2 if pos_key == "row" else 1):
-        story = _as_text(r.get(text_col)) if text_col else ""
+        story = clean_text(_as_text(r.get(text_col))) if text_col else ""
         if not story:
             continue
         champ = _as_text(r.get(name_col)) if name_col else fallback_name
@@ -153,7 +169,7 @@ def load_pdf(path: Path) -> list[Document]:
 
 
 def load_txt(path: Path) -> list[Document]:
-    text = read_text(path).strip()
+    text = clean_text(read_text(path))
     champ = clean_stem(path.stem)
     return [Document(page_content=text, metadata={"source": path.name, "champion": champ})] if text else []
 
